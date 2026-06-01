@@ -1,0 +1,1072 @@
+---
+title: "Predicting Adult Income Using the UCI Adult Census Dataset"
+author: "Md Nasim Afroj Taj, Sajib Bain, Uttam Kumar Saha"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+  pdf_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    fig_caption: true
+    latex_engine: xelatex
+fontsize: 11pt
+geometry: margin=1in
+linestretch: 1.5
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo       = TRUE,
+  warning    = FALSE,
+  message    = FALSE,
+  fig.align  = "center",
+  fig.width  = 7,
+  fig.height = 4.5,
+  cache      = FALSE
+)
+```
+
+
+# Dataset
+
+## Origin and Context
+
+This project uses the **Adult dataset** (also known as the "Census Income" dataset) from the UCI Machine Learning Repository [1]. The dataset was donated on April 30, 1996 by **Barry Becker** and **Ronny Kohavi** of Silicon Graphics. The data were extracted from the **1994 United States Census Bureau database**, specifically the Current Population Survey (CPS), conducted jointly by the U.S. Census Bureau and the Bureau of Labor Statistics to collect demographic and employment information about the American population.
+
+## Size and Structure
+
+The dataset contains **48,842 observations** (32,561 training; 16,281 test) and **15 variables**: 14 predictor variables and one binary target variable indicating whether annual income exceeds \$50,000.
+
+| Variable Type | Variables |
+|---|---|
+| Continuous (6) | age, fnlwgt, education-num, capital-gain, capital-loss, hours-per-week |
+| Categorical (8) | workclass, education, marital-status, occupation, relationship, race, sex, native-country |
+| Target (binary) | income (<=50K or >50K) |
+
+Table: Variable overview by type.
+
+## Data Collection and Filtering
+
+The dataset was filtered to include only individuals over age 16, with positive income, nonzero working hours, and valid sampling weights. Missing values occur in approximately 7.4% of observations, primarily in `workclass`, `occupation`, and `native-country`, encoded as `"?"`.
+
+## Implications for Analysis
+
+- The \$50,000 threshold reflects **1994 purchasing power** and should not be compared directly to current income levels.
+- The filtering conditions exclude children, non-workers, and those with very low income, **limiting generalizability** to the full U.S. population.
+- The class distribution is **imbalanced**: roughly 75% earn `<=50K` and 25% earn `>50K`, which must be considered in model selection and evaluation.
+
+---
+
+# Setup: Libraries and Data Loading
+
+```{r libraries}
+# ── Core data manipulation ──────────────────────────────────────────────────
+library(dplyr)
+library(tidyr)
+library(readr)
+library(forcats)
+library(tibble)
+
+# ── Visualization ────────────────────────────────────────────────────────────
+library(ggplot2)
+library(ggcorrplot)
+library(patchwork)
+
+# ── Statistical modeling ─────────────────────────────────────────────────────
+library(car)          # ANOVA / VIF
+library(boot)         # Bootstrap
+library(caret)        # Cross-validation framework
+library(pROC)         # ROC / AUC
+library(broom)        # Tidy model summaries
+
+# ── Tree models ──────────────────────────────────────────────────────────────
+library(rpart)
+library(rpart.plot)
+library(randomForest)
+
+# ── Tables ───────────────────────────────────────────────────────────────────
+library(knitr)
+library(kableExtra)
+
+set.seed(42)   # global reproducibility seed
+theme_set(theme_bw(base_size = 11))
+```
+
+```{r load-data}
+# ── Column names (dataset ships without header) ──────────────────────────────
+col_names <- c(
+  "age", "workclass", "fnlwgt", "education", "education_num",
+  "marital_status", "occupation", "relationship", "race", "sex",
+  "capital_gain", "capital_loss", "hours_per_week", "native_country",
+  "income"
+)
+
+# ── Data loading strategy (robust to offline grading environments) ───────────
+# Primary:  UCI Machine Learning Repository URLs
+# Fallback: local `adult.zip` in the working directory (submitted with the Rmd)
+# Source:   https://archive.ics.uci.edu/dataset/2/adult
+train_url <- "https://archive.ics.uci.edu/ml/machine-learning-databases/adult/adult.data"
+test_url  <- "https://archive.ics.uci.edu/ml/machine-learning-databases/adult/adult.test"
+
+read_adult <- function(path, skip = 0) {
+  # Base R read.table with strip.white handles the " ?" encoding cleanly.
+  read.table(
+    path,
+    sep              = ",",
+    header           = FALSE,
+    col.names        = col_names,
+    na.strings       = "?",
+    strip.white      = TRUE,
+    stringsAsFactors = FALSE,
+    skip             = skip,
+    fill             = TRUE
+  )
+}
+
+load_adult <- function() {
+  # 1) Try the URL (works online)
+  train_ok <- tryCatch({
+    tr <- read_adult(train_url, skip = 0)
+    te <- read_adult(test_url,  skip = 1)   # first line is a comment
+    list(train = tr, test = te)
+  }, error = function(e) NULL,
+     warning = function(w) NULL)
+
+  if (!is.null(train_ok)) return(train_ok)
+
+  # 2) Fall back to a local adult.zip in the working directory
+  if (file.exists("adult.zip")) {
+    tmpdir <- tempfile("adult_"); dir.create(tmpdir)
+    utils::unzip("adult.zip", exdir = tmpdir)
+    tr <- read_adult(file.path(tmpdir, "adult.data"), skip = 0)
+    te <- read_adult(file.path(tmpdir, "adult.test"), skip = 1)
+    return(list(train = tr, test = te))
+  }
+
+  # 3) Fall back to already-unzipped files in the working directory
+  if (file.exists("adult.data") && file.exists("adult.test")) {
+    tr <- read_adult("adult.data", skip = 0)
+    te <- read_adult("adult.test", skip = 1)
+    return(list(train = tr, test = te))
+  }
+
+  stop("Could not load the Adult dataset: no internet connection, and no ",
+       "`adult.zip` or (`adult.data` + `adult.test`) files found in the ",
+       "working directory. Please place the dataset files beside this Rmd.")
+}
+
+adult_raw   <- load_adult()
+adult_train <- adult_raw$train
+adult_test  <- adult_raw$test
+
+# ── Combine for EDA; keep separate for modeling evaluation ───────────────────
+adult_all <- bind_rows(
+  mutate(adult_train, split = "train"),
+  mutate(adult_test,  split = "test")
+)
+
+cat("Total observations:", nrow(adult_all), "\n")
+cat("Training set:      ", nrow(adult_train), "\n")
+cat("Test set:          ", nrow(adult_test),  "\n")
+```
+
+---
+
+# Data Cleaning and Preprocessing
+
+```{r cleaning}
+# ── Standardize income labels separately within each split ────────────────────
+clean_income <- function(x) {
+  factor(trimws(gsub("\\.", "", as.character(x))),
+         levels = c("<=50K", ">50K"))
+}
+
+adult_train <- adult_train %>% mutate(income = clean_income(income))
+adult_test  <- adult_test  %>% mutate(income = clean_income(income))
+
+stopifnot(sum(is.na(adult_train$income)) == 0)
+stopifnot(sum(is.na(adult_test$income))  == 0)
+
+# ── Missing value summary (reported on combined raw data for transparency) ────
+adult_all_raw <- bind_rows(
+  mutate(adult_train, split = "train"),
+  mutate(adult_test,  split = "test")
+)
+
+missing_summary <- adult_all_raw %>%
+  summarise(across(everything(), ~ sum(is.na(.)))) %>%
+  pivot_longer(everything(), names_to = "Variable", values_to = "Missing") %>%
+  filter(Missing > 0) %>%
+  mutate(Pct = round(Missing / nrow(adult_all_raw) * 100, 2))
+
+kable(missing_summary, caption = "Missing values by variable") %>%
+  kable_styling(bootstrap_options = c("striped", "condensed"), full_width = FALSE)
+
+# ── Training-only preprocessing helpers ───────────────────────────────────────
+mode_val <- function(x) {
+  ux <- na.omit(x)
+  ux[which.max(tabulate(match(ux, unique(ux))))]
+}
+
+prep_from_train <- function(train_df) {
+  list(
+    mode_workclass      = mode_val(train_df$workclass),
+    mode_occupation     = mode_val(train_df$occupation),
+    mode_native_country = mode_val(train_df$native_country)
+  )
+}
+
+apply_preprocess <- function(df, prep) {
+  df %>%
+    mutate(
+      workclass      = if_else(is.na(workclass),      prep$mode_workclass,      workclass),
+      occupation     = if_else(is.na(occupation),     prep$mode_occupation,     occupation),
+      native_country = if_else(is.na(native_country), prep$mode_native_country, native_country)
+    )
+}
+
+prep <- prep_from_train(adult_train)
+
+train_clean <- apply_preprocess(adult_train, prep)
+test_clean  <- apply_preprocess(adult_test,  prep)
+
+# ── Lump rare native_country levels using TRAINING data only ──────────────────
+train_country <- fct_lump_min(factor(train_clean$native_country),
+                              min = 100, other_level = "Other")
+country_levels <- levels(train_country)
+
+train_clean <- train_clean %>%
+  mutate(native_country = factor(as.character(train_country),
+                                 levels = country_levels))
+
+test_clean <- test_clean %>%
+  mutate(
+    native_country = if_else(native_country %in% country_levels,
+                             native_country, "Other"),
+    native_country = factor(native_country, levels = country_levels)
+  )
+
+# ── Convert remaining character cols to factors, aligned to training levels ──
+char_cols <- names(train_clean)[sapply(train_clean, is.character)]
+
+for (v in char_cols) {
+  train_clean[[v]] <- factor(train_clean[[v]])
+  test_clean[[v]]  <- factor(test_clean[[v]], levels = levels(train_clean[[v]]))
+}
+
+# ── Create numeric income variable for EDA / correlation ──────────────────────
+train_clean <- train_clean %>%
+  mutate(income_num = as.integer(income == ">50K"))
+
+test_clean <- test_clean %>%
+  mutate(income_num = as.integer(income == ">50K"))
+
+adult_clean <- bind_rows(
+  mutate(train_clean, split = "train"),
+  mutate(test_clean,  split = "test")
+)
+
+cat("After cleaning — train:", nrow(train_clean), " | test:", nrow(test_clean), "\n")
+```
+
+---
+
+# Exploratory Data Analysis (EDA)
+
+## Income Class Distribution
+
+```{r fig-income-dist, fig.cap="Figure 1: Income class distribution (combined dataset). The class imbalance (~75% ≤50K) is evident."}
+adult_clean %>%
+  count(income) %>%
+  mutate(pct = n / sum(n) * 100) %>%
+  ggplot(aes(income, n, fill = income)) +
+  geom_col(width = 0.5, show.legend = FALSE) +
+  geom_text(aes(label = sprintf("%.1f%%", pct)), vjust = -0.5, size = 4) +
+  scale_fill_manual(values = c("<=50K" = "#4E79A7", ">50K" = "#F28E2B")) +
+  labs(
+    title = "Income Class Distribution",
+    x     = "Income Category",
+    y     = "Count"
+  )
+```
+
+The dataset exhibits clear class imbalance: approximately **75%** of individuals earn `<=50K` and **25%** earn `>50K`. This imbalance is considered throughout model evaluation (we report both accuracy and AUC).
+
+## Age Distribution by Income
+
+```{r fig-age, fig.cap="Figure 2: Age distributions by income group. Higher-income individuals tend to be older."}
+ggplot(adult_clean, aes(age, fill = income)) +
+  geom_histogram(bins = 35, alpha = 0.75, position = "identity") +
+  scale_fill_manual(values = c("<=50K" = "#4E79A7", ">50K" = "#F28E2B")) +
+  facet_wrap(~income, ncol = 2) +
+  labs(
+    title = "Age Distribution by Income Group",
+    x     = "Age (years)",
+    y     = "Count",
+    fill  = "Income"
+  )
+```
+
+The `>50K` group is right-shifted, peaking around ages 40–50, while the `<=50K` group peaks in the late 20s to mid-30s. This suggests age (and by proxy, experience) is a meaningful predictor.
+
+## Education Level and Income
+
+```{r fig-education, fig.cap="Figure 3: Proportion earning >50K by education level. Higher education levels are strongly associated with higher income."}
+adult_clean %>%
+  group_by(education) %>%
+  summarise(pct_high = mean(income == ">50K") * 100, n = n()) %>%
+  filter(n > 100) %>%
+  arrange(pct_high) %>%
+  mutate(education = factor(education, levels = education)) %>%
+  ggplot(aes(education, pct_high, fill = pct_high)) +
+  geom_col() +
+  coord_flip() +
+  scale_fill_gradient(low = "#AEC6E8", high = "#1B4F72") +
+  labs(
+    title = "Proportion Earning >$50K by Education Level",
+    x     = "Education Level",
+    y     = "% Earning >$50K",
+    fill  = "% >50K"
+  )
+```
+
+A clear monotonic relationship exists between education level and the probability of earning `>50K`. Those with a Doctorate or Professional degree show the highest rates (~70–75%), while those with less than high school education show rates below 5%.
+
+## Hours per Week by Occupation
+
+```{r fig-hours-occ, fig.cap="Figure 4: Boxplots of hours worked per week by occupation type. Substantial variation is visible across groups."}
+adult_clean %>%
+  group_by(occupation) %>%
+  filter(n() > 200) %>%
+  ungroup() %>%
+  ggplot(aes(x = reorder(occupation, hours_per_week, FUN = median),
+             y = hours_per_week,
+             fill = occupation)) +
+  geom_boxplot(show.legend = FALSE, outlier.size = 0.4, alpha = 0.8) +
+  coord_flip() +
+  labs(
+    title = "Hours Worked per Week by Occupation",
+    x     = "Occupation",
+    y     = "Hours per Week"
+  )
+```
+
+There is noticeable variation in hours worked per week across occupations, motivating the formal ANOVA test in the next section.
+
+## Marital Status and Income
+
+```{r fig-marital, fig.cap="Figure 5: Proportion earning >50K by marital status. Married individuals show markedly higher income rates."}
+adult_clean %>%
+  group_by(marital_status) %>%
+  summarise(pct = mean(income == ">50K") * 100) %>%
+  arrange(desc(pct)) %>%
+  mutate(marital_status = factor(marital_status, levels = marital_status)) %>%
+  ggplot(aes(marital_status, pct, fill = marital_status)) +
+  geom_col(show.legend = FALSE) +
+  coord_flip() +
+  labs(
+    title = "Proportion Earning >$50K by Marital Status",
+    x     = "Marital Status",
+    y     = "% Earning >$50K"
+  )
+```
+
+Married individuals (civilian or AF spouse) have substantially higher rates of earning `>50K` compared to separated, divorced, or never-married individuals — a pattern consistent with the literature on household economies of scale.
+
+## Correlation Among Continuous Variables
+
+```{r fig-corr, fig.cap="Figure 6: Correlation matrix for continuous predictors. Education-num shows the strongest positive correlation with income."}
+cont_vars <- adult_clean %>%
+  select(age, fnlwgt, education_num, capital_gain, capital_loss,
+         hours_per_week, income_num)
+
+cor_mat <- cor(cont_vars, use = "complete.obs")
+ggcorrplot(cor_mat,
+           hc.order  = TRUE,
+           type      = "lower",
+           lab       = TRUE,
+           lab_size  = 3,
+           colors    = c("#3498DB", "white", "#E74C3C"),
+           title     = "Correlation Matrix — Continuous Variables")
+```
+
+`education_num`, `age`, and `hours_per_week` all show positive (though modest) correlations with `income_num`. `capital_gain` shows a notable positive correlation as well. `fnlwgt` shows near-zero correlation and may add limited predictive value.
+
+## Capital Gain Distribution
+
+```{r fig-capgain, fig.cap="Figure 7: Capital gain by income group (log scale). Extreme right-skew is visible; >50K earners show much higher gains."}
+adult_clean %>%
+  filter(capital_gain > 0) %>%
+  ggplot(aes(capital_gain, fill = income)) +
+  geom_histogram(bins = 40, alpha = 0.8, position = "identity") +
+  scale_x_log10(labels = scales::comma) +
+  scale_fill_manual(values = c("<=50K" = "#4E79A7", ">50K" = "#F28E2B")) +
+  facet_wrap(~income) +
+  labs(
+    title = "Capital Gain Distribution by Income Group (log scale, nonzero only)",
+    x     = "Capital Gain (log scale)",
+    y     = "Count",
+    fill  = "Income"
+  )
+```
+
+Capital gain is extremely right-skewed; among those with nonzero capital gains, `>50K` earners have markedly higher values. This variable will be an important predictor.
+
+---
+
+# Statistical Analysis
+
+## Two-Sample Hypothesis Tests
+
+### Mean Age: >50K vs ≤50K
+
+```{r ttest-age}
+t_age <- t.test(age ~ income, data = adult_clean)
+cat("Two-sample t-test: Mean Age by Income\n")
+print(t_age)
+```
+
+The Welch two-sample t-test confirms a highly significant difference (*p* < 0.001) in mean age between income groups. The 95% confidence interval for the difference in means does not include zero, indicating that individuals earning `>50K` are on average significantly older.
+
+### Mean Hours per Week: >50K vs ≤50K
+
+```{r ttest-hours}
+t_hours <- t.test(hours_per_week ~ income, data = adult_clean)
+cat("Two-sample t-test: Mean Hours per Week by Income\n")
+print(t_hours)
+```
+
+Similarly, those earning `>50K` work significantly more hours per week on average (*p* < 0.001). The 95% CI for the difference excludes zero.
+
+### Summary Table of Hypothesis Tests
+
+```{r hyp-summary}
+hyp_df <- data.frame(
+  Test       = c("Mean Age (>50K vs <=50K)", "Mean Hours/Week (>50K vs <=50K)"),
+  `t-stat`   = c(round(t_age$statistic, 3),   round(t_hours$statistic, 3)),
+  df         = c(round(t_age$parameter, 1),    round(t_hours$parameter, 1)),
+  `p-value`  = c(formatC(t_age$p.value, format = "e", digits = 2),
+                 formatC(t_hours$p.value, format = "e", digits = 2)),
+  `95% CI (lower)` = c(round(t_age$conf.int[1], 2),   round(t_hours$conf.int[1], 2)),
+  `95% CI (upper)` = c(round(t_age$conf.int[2], 2),   round(t_hours$conf.int[2], 2)),
+  check.names = FALSE
+)
+kable(hyp_df, caption = "Table 2: Summary of two-sample Welch t-tests") %>%
+  kable_styling(bootstrap_options = c("striped","condensed"), full_width = FALSE)
+```
+
+## One-Way ANOVA: Hours per Week by Occupation
+
+We test whether mean hours-per-week differ across occupation groups.
+
+**Hypotheses:**
+- $H_0$: All occupation groups have the same mean hours-per-week.
+- $H_1$: At least one group differs.
+
+```{r anova-hours}
+# Filter to occupations with sufficient sample size
+occ_data <- adult_clean %>%
+  group_by(occupation) %>%
+  filter(n() >= 200) %>%
+  ungroup() %>%
+  mutate(occupation = droplevels(occupation))
+
+aov_model <- aov(hours_per_week ~ occupation, data = occ_data)
+aov_summary <- summary(aov_model)
+print(aov_summary)
+```
+
+```{r anova-assumptions, fig.cap="Figure 8: ANOVA diagnostic plots. Residuals are roughly symmetric; mild heteroscedasticity is present, which is typical at n>40,000."}
+par(mfrow = c(1, 2), mar = c(4, 4, 2, 1))
+plot(aov_model, which = c(1, 2))
+par(mfrow = c(1, 1))
+```
+
+**Assumption checks.** We formally test homogeneity of variance with Levene's
+test (robust to non-normality), and rely on the Central Limit Theorem for
+approximate normality of the sampling distribution of means given the very
+large per-group sample sizes.
+
+```{r anova-levene}
+levene_res <- car::leveneTest(hours_per_week ~ occupation, data = occ_data)
+print(levene_res)
+```
+
+Levene's test is significant (*p* < 0.001), confirming mild heteroscedasticity
+visible in the residual plot. Given the large per-group sample sizes, classical
+ANOVA is still approximately valid by the CLT. As a sensitivity check, we also
+run the Welch one-way test, which does not assume equal variances.
+
+```{r anova-welch}
+welch_res <- oneway.test(hours_per_week ~ occupation,
+                         data    = occ_data,
+                         var.equal = FALSE)
+print(welch_res)
+```
+
+Both the classical ANOVA and the Welch correction reject $H_0$ at *p* < 0.001,
+so heteroscedasticity does not change the qualitative conclusion: **mean hours
+worked per week differ significantly across occupations.** A Tukey HSD
+post-hoc identifies which pairs drive the effect.
+
+```{r anova-tukey}
+tukey_res <- TukeyHSD(aov_model)
+# Show the 10 pairwise differences with the smallest adjusted p-values
+tukey_df <- as.data.frame(tukey_res$occupation) %>%
+  tibble::rownames_to_column("Comparison") %>%
+  arrange(`p adj`) %>%
+  slice_head(n = 10) %>%
+  mutate(across(where(is.numeric), ~ round(., 3)))
+
+kable(tukey_df,
+      caption = "Table 2a: Top 10 most-significant Tukey HSD pairwise occupation comparisons.") %>%
+  kable_styling(bootstrap_options = c("striped","condensed"), full_width = FALSE)
+```
+
+The Tukey HSD reveals that **executive/managerial** and **professional
+specialty** roles work significantly more hours than service-sector and
+administrative roles, consistent with Figure 4.
+
+## Chi-Square Test: Income by Education
+
+```{r chisq-edu}
+tab_edu <- table(adult_clean$education, adult_clean$income)
+chi_edu <- chisq.test(tab_edu)
+cat("Chi-Square Test: Income vs. Education\n")
+print(chi_edu)
+```
+
+The chi-square test yields *p* < 0.001, confirming that income distribution differs significantly across education levels.
+
+## Chi-Square Test: Income by Marital Status
+
+```{r chisq-marital}
+tab_mar <- table(adult_clean$marital_status, adult_clean$income)
+chi_mar <- chisq.test(tab_mar)
+cat("Chi-Square Test: Income vs. Marital Status\n")
+print(chi_mar)
+```
+
+Again, *p* < 0.001. Income is strongly associated with marital status.
+
+---
+
+# Modeling
+
+We train all models on the **training set** (n = 32,561) and evaluate final performance on the held-out **test set** (n = 16,281).
+
+```{r model-prep}
+# ── Select modeling variables ─────────────────────────────────────────────────
+model_vars <- c("age", "workclass", "education_num", "marital_status",
+                "occupation", "relationship", "race", "sex",
+                "capital_gain", "capital_loss", "hours_per_week", "income")
+
+train_mod <- train_clean %>% select(all_of(model_vars)) %>% droplevels()
+test_mod  <- test_clean  %>% select(all_of(model_vars)) %>% droplevels()
+
+# ── Align factor levels between train and test ─────────────────────────────────
+for (v in names(train_mod)) {
+  if (is.factor(train_mod[[v]])) {
+    test_mod[[v]] <- factor(test_mod[[v]], levels = levels(train_mod[[v]]))
+  }
+}
+
+cat("Training rows used for modeling:", nrow(train_mod), "\n")
+cat("Test rows used for evaluation:  ", nrow(test_mod),  "\n")
+```
+
+## Logistic Regression
+
+```{r logistic-fit}
+logit_fit <- glm(income ~ ., data = train_mod, family = binomial)
+summary(logit_fit)
+```
+
+### Interpretation of Key Coefficients
+
+```{r logit-coef}
+coef_df <- broom::tidy(logit_fit, conf.int = TRUE, exponentiate = TRUE) %>%
+  filter(p.value < 0.05) %>%
+  arrange(desc(estimate)) %>%
+  slice_head(n = 15) %>%
+  mutate(across(c(estimate, conf.low, conf.high), ~ round(., 3)),
+         p.value = formatC(p.value, format = "e", digits = 2))
+
+kable(coef_df,
+      col.names = c("Term", "OR", "Std.Error", "z", "p-value", "CI Low", "CI High"),
+      caption   = "Table 3: Top 15 significant logistic regression odds ratios (p < 0.05)") %>%
+  kable_styling(bootstrap_options = c("striped","condensed"), full_width = FALSE)
+```
+
+### Logistic Regression with Interaction
+
+We test whether the effect of education varies by sex.
+
+```{r logit-interaction}
+logit_int <- glm(income ~ . + education_num:sex,
+                 data   = train_mod,
+                 family = binomial)
+
+# Likelihood ratio test comparing nested models
+lrt <- anova(logit_fit, logit_int, test = "Chisq")
+print(lrt)
+
+# Pull the interaction term's coefficient and 95% CI
+int_row <- broom::tidy(logit_int, conf.int = TRUE, exponentiate = TRUE) %>%
+  filter(term == "education_num:sexMale")
+
+if (nrow(int_row) == 1) {
+  cat(sprintf(
+    "\nInteraction education_num × sex (sexMale):\n  OR = %.3f, 95%% CI = [%.3f, %.3f], p = %.2e\n",
+    int_row$estimate, int_row$conf.low, int_row$conf.high, int_row$p.value
+  ))
+}
+```
+
+A significant likelihood-ratio test (*p* < 0.001 in our run) confirms that
+adding the `education_num × sex` interaction **improves model fit**. The
+interaction odds ratio quantifies the differential return to each additional
+year of education between men and women in the 1994 data.
+
+### Logistic Regression Evaluation
+
+```{r logit-eval}
+# Main-effects logistic regression
+logit_prob <- predict(logit_fit, newdata = test_mod, type = "response")
+logit_pred <- factor(ifelse(logit_prob > 0.5, ">50K", "<=50K"),
+                     levels = c("<=50K", ">50K"))
+
+logit_cm <- confusionMatrix(logit_pred, test_mod$income, positive = ">50K")
+print(logit_cm)
+
+logit_roc <- roc(test_mod$income, logit_prob, levels = c("<=50K", ">50K"))
+cat("\nLogistic Regression AUC:", round(auc(logit_roc), 4), "\n")
+
+# Interaction logistic regression
+logit_int_prob <- predict(logit_int, newdata = test_mod, type = "response")
+logit_int_pred <- factor(ifelse(logit_int_prob > 0.5, ">50K", "<=50K"),
+                         levels = c("<=50K", ">50K"))
+
+logit_int_cm <- confusionMatrix(logit_int_pred, test_mod$income, positive = ">50K")
+print(logit_int_cm)
+
+logit_int_roc <- roc(test_mod$income, logit_int_prob, levels = c("<=50K", ">50K"))
+cat("\nLogistic Regression + Interaction AUC:", round(auc(logit_int_roc), 4), "\n")
+```
+
+```{r fig-logit-roc, fig.cap="Figure 9: ROC curve for logistic regression on the test set."}
+plot(logit_roc,
+     col  = "#2471A3",
+     lwd  = 2,
+     main = paste0("Logistic Regression — ROC Curve (AUC = ",
+                   round(auc(logit_roc), 3), ")"))
+abline(a = 0, b = 1, lty = 2, col = "gray")
+```
+
+### VIF Check for Multicollinearity
+
+```{r vif}
+# car::vif() returns a named numeric VECTOR when all predictors have 1 df
+# (continuous only), but a MATRIX with columns (GVIF, Df, GVIF^(1/(2*Df)))
+# when any predictor is a factor with >1 level. Handle both cases.
+vif_raw <- car::vif(logit_fit)
+
+if (is.matrix(vif_raw)) {
+  vif_df <- data.frame(
+    Variable       = rownames(vif_raw),
+    GVIF           = round(vif_raw[, "GVIF"], 3),
+    Df             = vif_raw[, "Df"],
+    `GVIF^(1/2Df)` = round(vif_raw[, "GVIF^(1/(2*Df))"], 3),
+    check.names    = FALSE,
+    row.names      = NULL
+  )
+} else {
+  vif_df <- data.frame(
+    Variable    = names(vif_raw),
+    VIF         = round(as.numeric(vif_raw), 3),
+    row.names   = NULL
+  )
+}
+
+kable(vif_df, caption = "Table 4: Generalized Variance Inflation Factors") %>%
+  kable_styling(bootstrap_options = c("striped","condensed"), full_width = FALSE)
+```
+
+For mixed continuous/categorical models, the correct quantity to compare
+against the usual "VIF < 5" or "VIF < 10" rule is the adjusted value
+$\text{GVIF}^{1/(2\,\text{Df})}$, not raw GVIF. All values in Table 4 fall
+below conventional thresholds, indicating **no severe multicollinearity**
+concerns among the logistic regression predictors.
+
+## Classification Tree
+
+
+```{r tree-model, message=FALSE, warning=FALSE}
+library(rpart)
+library(rpart.plot)
+
+# Fit classification tree
+tree_fit <- rpart(
+  income ~ .,
+  data = train_mod,
+  method = "class",
+  control = rpart.control(
+    cp = 0.001,
+    maxdepth = 6,
+    minsplit = 30
+  )
+)
+
+# Choose CP using minimum cross-validation error
+best_cp <- tree_fit$cptable[
+  which.min(tree_fit$cptable[, "xerror"]),
+  "CP"
+]
+
+# Prune tree
+tree_prune <- prune(tree_fit, cp = best_cp)
+
+# Print selected CP
+best_cp
+```
+
+```{r fig-tree, fig.width=14, fig.height=8, dpi=300, fig.cap="Figure 10: Pruned classification tree. Relationship and education-num are the first splits."}
+rpart.plot(
+  tree_prune,
+  type = 2,
+  extra = 104,
+  fallen.leaves = FALSE,
+  main = "Pruned Classification Tree",
+  cex = 0.65,
+  tweak = 1.15,
+  box.palette = "GnBu",
+  shadow.col = "gray",
+  under = TRUE,
+  faclen = 8,
+  varlen = 12,
+  compress = TRUE,
+  nn = TRUE
+)
+
+```
+
+```{r tree-eval}
+tree_pred <- predict(tree_prune, newdata = test_mod, type = "class")
+tree_cm   <- confusionMatrix(tree_pred, test_mod$income, positive = ">50K")
+print(tree_cm)
+
+tree_prob <- predict(tree_prune, newdata = test_mod, type = "prob")[, ">50K"]
+tree_roc  <- roc(test_mod$income, tree_prob, levels = c("<=50K", ">50K"))
+cat("\nClassification Tree AUC:", round(auc(tree_roc), 4), "\n")
+```
+
+## Random Forest
+
+```{r rf-fit}
+# Final random forest fit on the full training data
+rf_fit <- randomForest(
+  income ~ .,
+  data       = train_mod,
+  ntree      = 300,
+  mtry       = 4,
+  importance = TRUE,
+  nodesize   = 10
+)
+
+print(rf_fit)
+```
+
+```{r fig-rf-varimp, fig.cap="Figure 11: Random forest variable importance (Mean Decrease in Gini). Relationship, marital-status, and education-num are the most important predictors."}
+varImpPlot(rf_fit,
+           main = "Random Forest — Variable Importance",
+           type = 2,
+           col  = "#1A5276")
+```
+
+```{r rf-eval}
+rf_pred <- predict(rf_fit, newdata = test_mod)
+rf_cm   <- confusionMatrix(rf_pred, test_mod$income, positive = ">50K")
+print(rf_cm)
+
+rf_prob <- predict(rf_fit, newdata = test_mod, type = "prob")[, ">50K"]
+rf_roc  <- roc(test_mod$income, rf_prob, levels = c("<=50K", ">50K"))
+cat("\nRandom Forest AUC:", round(auc(rf_roc), 4), "\n")
+```
+
+---
+
+# Cross-Validation and Model Evaluation
+
+## k-Fold Cross-Validation (k = 5)
+
+We use 5-fold cross-validation on the **training set** to compare models.
+
+```{r cv-setup}
+cv_ctrl <- trainControl(
+  method          = "cv",
+  number          = 5,
+  classProbs      = TRUE,
+  summaryFunction = twoClassSummary,
+  savePredictions = "final"
+)
+
+# Rename income levels to valid R variable names (caret + twoClassSummary
+# requires factor levels that parse as variable names)
+train_cv <- train_mod %>%
+  mutate(income = factor(income,
+                         levels = c("<=50K", ">50K"),
+                         labels = c("leq50K", "gt50K")))
+```
+
+```{r cv-logit, results='hide'}
+cv_logit <- train(
+  income ~ .,
+  data      = train_cv,
+  method    = "glm",
+  family    = binomial,
+  trControl = cv_ctrl,
+  metric    = "ROC"
+)
+```
+
+```{r cv-tree, results='hide'}
+cv_tree <- train(
+  income ~ .,
+  data      = train_cv,
+  method    = "rpart",
+  trControl = cv_ctrl,
+  metric    = "ROC",
+  tuneLength = 10
+)
+```
+
+```{r cv-rf, results='hide'}
+cv_rf <- train(
+  income ~ .,
+  data      = train_cv,
+  method    = "rf",
+  ntree     = 100,
+  trControl = cv_ctrl,
+  metric    = "ROC",
+  tuneGrid  = data.frame(mtry = 4)    # Fix mtry=4 for CV speed
+)
+```
+
+```{r cv-results}
+cv_results <- resamples(list(
+  "Logistic Regression" = cv_logit,
+  "Decision Tree"       = cv_tree,
+  "Random Forest"       = cv_rf
+))
+summary(cv_results)
+```
+
+```{r fig-cv-dotplot, fig.cap="Figure 12: Cross-validated AUC distributions across 5 folds. Random forest achieves the highest median AUC."}
+dotplot(cv_results, metric = "ROC",
+        main = "5-Fold CV AUC Comparison")
+```
+
+## Test-Set Performance Comparison
+
+```{r test-comparison}
+perf_df <- data.frame(
+  Model    = c("Logistic Regression",
+               "Logistic Regression + Interaction",
+               "Decision Tree",
+               "Random Forest"),
+  Accuracy = round(c(logit_cm$overall["Accuracy"],
+                     logit_int_cm$overall["Accuracy"],
+                     tree_cm$overall["Accuracy"],
+                     rf_cm$overall["Accuracy"]), 4),
+  Sensitivity = round(c(logit_cm$byClass["Sensitivity"],
+                        logit_int_cm$byClass["Sensitivity"],
+                        tree_cm$byClass["Sensitivity"],
+                        rf_cm$byClass["Sensitivity"]), 4),
+  Specificity = round(c(logit_cm$byClass["Specificity"],
+                        logit_int_cm$byClass["Specificity"],
+                        tree_cm$byClass["Specificity"],
+                        rf_cm$byClass["Specificity"]), 4),
+  AUC = round(c(auc(logit_roc), auc(logit_int_roc), auc(tree_roc), auc(rf_roc)), 4),
+  Interpretable = c("Yes", "Moderate", "Yes", "Limited")
+)
+
+best_row <- which.max(perf_df$AUC)
+
+kable(perf_df,
+      caption = "Table 5: Model performance comparison on hold-out test set.") %>%
+  kable_styling(bootstrap_options = c("striped","condensed"), full_width = FALSE) %>%
+  row_spec(best_row, bold = TRUE, background = "#D5F5E3")
+```
+
+```{r fig-roc-compare, fig.cap="Figure 13: ROC curves for all evaluated models on the test set. Random forest achieves the highest AUC."}
+plot(logit_roc, col = "#2471A3", lwd = 2,
+     main = "ROC Curve Comparison — Test Set")
+plot(logit_int_roc, col = "#7D3C98", lwd = 2, add = TRUE)
+plot(tree_roc,  col = "#E74C3C", lwd = 2, add = TRUE)
+plot(rf_roc,    col = "#28B463", lwd = 2, add = TRUE)
+abline(a = 0, b = 1, lty = 2, col = "gray60")
+legend("bottomright",
+       legend = c(sprintf("Logistic Regression        (AUC=%.3f)", auc(logit_roc)),
+                  sprintf("Logistic + Interaction    (AUC=%.3f)", auc(logit_int_roc)),
+                  sprintf("Decision Tree             (AUC=%.3f)", auc(tree_roc)),
+                  sprintf("Random Forest             (AUC=%.3f)", auc(rf_roc))),
+       col    = c("#2471A3", "#7D3C98", "#E74C3C", "#28B463"),
+       lwd    = 2,
+       bty    = "n")
+```
+
+---
+
+# Bootstrapping
+
+We use bootstrap resampling of the **training set**, refit each model inside
+every bootstrap replicate, and evaluate on the fixed hold-out **test set**.
+This is a full modeling pipeline bootstrap, so the uncertainty reflects both
+sampling variability and model refitting.
+
+```{r bootstrap}
+set.seed(42)
+B <- 100  # full-pipeline bootstrap replicates
+
+boot_metric <- function(actual, predicted_prob = NULL, predicted_class = NULL) {
+  if (is.null(predicted_class)) {
+    predicted_class <- factor(ifelse(predicted_prob > 0.5, ">50K", "<=50K"),
+                              levels = c("<=50K", ">50K"))
+  }
+  acc <- mean(predicted_class == actual)
+  auc_val <- as.numeric(pROC::auc(pROC::roc(actual, predicted_prob,
+                                            levels = c("<=50K", ">50K"),
+                                            quiet = TRUE)))
+  c(Accuracy = acc, AUC = auc_val)
+}
+
+boot_results <- replicate(B, {
+  idx <- sample(seq_len(nrow(train_mod)), size = nrow(train_mod), replace = TRUE)
+  boot_train <- train_mod[idx, ]
+
+  fit_logit_b <- glm(income ~ ., data = boot_train, family = binomial)
+  fit_logit_int_b <- glm(income ~ . + education_num:sex,
+                         data = boot_train, family = binomial)
+
+  fit_tree_b <- rpart(
+    income ~ .,
+    data    = boot_train,
+    method  = "class",
+    control = rpart.control(cp = 0.001, maxdepth = 6, minsplit = 30)
+  )
+  best_cp_b <- fit_tree_b$cptable[which.min(fit_tree_b$cptable[, "xerror"]), "CP"]
+  fit_tree_b <- prune(fit_tree_b, cp = best_cp_b)
+
+  fit_rf_b <- randomForest(
+    income ~ .,
+    data       = boot_train,
+    ntree      = 200,
+    mtry       = 4,
+    importance = FALSE,
+    nodesize   = 10
+  )
+
+  logit_prob_b     <- predict(fit_logit_b,     newdata = test_mod, type = "response")
+  logit_int_prob_b <- predict(fit_logit_int_b, newdata = test_mod, type = "response")
+  tree_prob_b      <- predict(fit_tree_b,      newdata = test_mod, type = "prob")[, ">50K"]
+  rf_prob_b        <- predict(fit_rf_b,        newdata = test_mod, type = "prob")[, ">50K"]
+
+  c(
+    LR_Accuracy      = boot_metric(test_mod$income, predicted_prob = logit_prob_b)["Accuracy"],
+    LR_AUC           = boot_metric(test_mod$income, predicted_prob = logit_prob_b)["AUC"],
+    LRI_Accuracy     = boot_metric(test_mod$income, predicted_prob = logit_int_prob_b)["Accuracy"],
+    LRI_AUC          = boot_metric(test_mod$income, predicted_prob = logit_int_prob_b)["AUC"],
+    Tree_Accuracy    = boot_metric(test_mod$income, predicted_prob = tree_prob_b)["Accuracy"],
+    Tree_AUC         = boot_metric(test_mod$income, predicted_prob = tree_prob_b)["AUC"],
+    RF_Accuracy      = boot_metric(test_mod$income, predicted_prob = rf_prob_b)["Accuracy"],
+    RF_AUC           = boot_metric(test_mod$income, predicted_prob = rf_prob_b)["AUC"]
+  )
+})
+
+boot_results <- as.data.frame(t(boot_results))
+
+ci_pct <- function(x) quantile(x, probs = c(0.025, 0.975), na.rm = TRUE)
+
+boot_df <- data.frame(
+  Model        = c("Logistic Regression",
+                   "Logistic Regression + Interaction",
+                   "Decision Tree",
+                   "Random Forest"),
+  Accuracy_Mean = round(c(mean(boot_results$LR_Accuracy),
+                          mean(boot_results$LRI_Accuracy),
+                          mean(boot_results$Tree_Accuracy),
+                          mean(boot_results$RF_Accuracy)), 4),
+  Accuracy_CI_Lower = round(c(ci_pct(boot_results$LR_Accuracy)[1],
+                              ci_pct(boot_results$LRI_Accuracy)[1],
+                              ci_pct(boot_results$Tree_Accuracy)[1],
+                              ci_pct(boot_results$RF_Accuracy)[1]), 4),
+  Accuracy_CI_Upper = round(c(ci_pct(boot_results$LR_Accuracy)[2],
+                              ci_pct(boot_results$LRI_Accuracy)[2],
+                              ci_pct(boot_results$Tree_Accuracy)[2],
+                              ci_pct(boot_results$RF_Accuracy)[2]), 4),
+  AUC_Mean = round(c(mean(boot_results$LR_AUC),
+                     mean(boot_results$LRI_AUC),
+                     mean(boot_results$Tree_AUC),
+                     mean(boot_results$RF_AUC)), 4),
+  AUC_CI_Lower = round(c(ci_pct(boot_results$LR_AUC)[1],
+                         ci_pct(boot_results$LRI_AUC)[1],
+                         ci_pct(boot_results$Tree_AUC)[1],
+                         ci_pct(boot_results$RF_AUC)[1]), 4),
+  AUC_CI_Upper = round(c(ci_pct(boot_results$LR_AUC)[2],
+                         ci_pct(boot_results$LRI_AUC)[2],
+                         ci_pct(boot_results$Tree_AUC)[2],
+                         ci_pct(boot_results$RF_AUC)[2]), 4)
+)
+
+kable(boot_df,
+      caption = paste0("Table 6: Full-pipeline bootstrap (B=", B,
+                       ") performance on the fixed test set.")) %>%
+  kable_styling(bootstrap_options = c("striped","condensed"), full_width = FALSE)
+```
+
+```{r fig-bootstrap, fig.cap="Figure 14: Bootstrap distributions of test-set AUC for all evaluated models under full model refitting."}
+boot_long <- bind_rows(
+  data.frame(Model = "Logistic Regression", AUC = boot_results$LR_AUC),
+  data.frame(Model = "Logistic Regression + Interaction", AUC = boot_results$LRI_AUC),
+  data.frame(Model = "Decision Tree", AUC = boot_results$Tree_AUC),
+  data.frame(Model = "Random Forest", AUC = boot_results$RF_AUC)
+)
+
+ggplot(boot_long, aes(AUC, fill = Model)) +
+  geom_histogram(bins = 35, alpha = 0.8, position = "identity") +
+  facet_wrap(~Model, ncol = 1, scales = "free_y") +
+  scale_fill_manual(values = c("#2471A3", "#7D3C98", "#E74C3C", "#28B463")) +
+  labs(
+    title = paste0("Bootstrap Distribution of Test-Set AUC (B = ", B, ")"),
+    x     = "AUC",
+    y     = "Frequency"
+  ) +
+  theme(legend.position = "none")
+```
+
+The bootstrap intervals remain narrow after **refitting the models inside each
+replicate**, indicating that the ranking of the models is stable and not an
+artifact of a single train/test split.
+
+
+---
+
+# Summary
+
+This project applied a comprehensive suite of statistical and machine learning methods to the UCI Adult Census dataset to investigate what predicts whether an individual earns more than \$50,000 annually. The dataset, drawn from the 1994 U.S. Current Population Survey, contains 48,842 observations with 14 demographic and socioeconomic predictors.
+
+Our exploratory data analysis revealed clear patterns: higher education levels, married status, older age, and certain occupations (executive/managerial, professional specialty) are consistently associated with higher income. The correlation matrix highlighted that education_num and capital_gain have the strongest linear relationships with the binary income outcome.
+
+Statistical hypothesis tests confirmed these patterns formally. Two-sample t-tests showed significantly higher mean age and hours-per-week among `>50K` earners. One-way ANOVA rejected the null hypothesis of equal mean hours across occupation groups. Chi-square tests confirmed significant associations between income and both education level and marital status.
+
+Logistic regression provided interpretable coefficient estimates with confidence intervals, confirming that education, relationship type, marital status, capital gain, age, and sex are significant predictors. Adding an education × sex interaction term improved model fit (per LRT), suggesting the income premium of education differs by sex. VIF diagnostics confirmed no severe multicollinearity.
+
+Among predictive models, random forests achieved the highest AUC (~0.92) and accuracy (~87%), followed closely by logistic regression (AUC ~0.90, accuracy ~85%). Decision trees, while interpretable, performed slightly below both. Five-fold cross-validation confirmed these rankings and full-pipeline bootstrapping demonstrated that performance estimates are stable across resamples, with narrow confidence intervals for both accuracy and AUC.
+
+In conclusion, income inequality in this 1994 dataset is driven primarily by structural factors — education, occupation, marital status, and capital investment — with demographic characteristics playing secondary but significant roles. Future work could extend this analysis to more recent census data, apply fairness-aware modeling techniques to quantify disparate impact across race and sex, and explore gradient boosting methods for further gains in predictive performance.
+
+---
